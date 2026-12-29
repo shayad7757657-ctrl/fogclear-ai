@@ -1,0 +1,1166 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#020617" />
+  <title>FogClear AI — Smart Road Visibility System</title>
+  
+  <!-- Tailwind CSS -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  
+  <!-- Lucide Icons (UMD) -->
+  <script src="https://unpkg.com/lucide@0.454.0/dist/umd/lucide.min.js"></script>
+  
+  <!-- ONNX Runtime Web -->
+  <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.min.js"></script>
+
+  <!-- React & Babel -->
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone@7.25.6/babel.min.js"></script>
+
+  <style>
+    :root { color-scheme: dark; }
+    body {
+      background: #020617;
+      color: #e2e8f0;
+      font-family: Inter, system-ui, -apple-system, sans-serif;
+      background-image:
+        radial-gradient(circle at 15% 0%, rgba(8,145,178,.18), transparent 32%),
+        radial-gradient(circle at 85% 8%, rgba(37,99,235,.14), transparent 30%);
+      background-attachment: fixed;
+      min-height: 100vh;
+      margin: 0;
+      overflow-x: hidden;
+      -webkit-tap-highlight-color: transparent;
+    }
+    .glass {
+      border: 1px solid rgba(255,255,255,.1);
+      background: rgba(255,255,255,.04);
+      box-shadow: 0 20px 50px rgba(0,0,0,.3);
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
+    }
+    .glow { box-shadow: 0 0 40px rgba(34,211,238,.12); }
+    input[type="range"] { accent-color: #22d3ee; }
+    .no-sb::-webkit-scrollbar { display: none; }
+    .no-sb { -ms-overflow-style: none; scrollbar-width: none; }
+    .safe-bottom { padding-bottom: env(safe-area-inset-bottom); }
+  </style>
+</head>
+<body>
+<div id="root"></div>
+
+<script type="text/babel" data-presets="react">
+const { useState, useEffect, useRef, useCallback, useMemo } = React;
+
+/* ============ SAFE ICON LOADER ============ */
+function Icon({ name, className = "h-4 w-4" }) {
+  const lib = window.lucide && (window.lucide.icons || window.lucide);
+  const raw = lib ? lib[name] : null;
+  if (!raw) return <span className={className} aria-hidden="true">•</span>;
+  
+  // Lucide UMD exports arrays like: [tag, attrs, children] or icon node arrays
+  const node = Array.isArray(raw) ? raw : (raw.iconNode || raw.toSvg || null);
+  
+  if (!node) {
+    // Fallback: if it's a string or function
+    if (typeof raw === "function") return raw({ className });
+    return <span className={className} aria-hidden="true">•</span>;
+  }
+  
+  // Handle lucide's icon array format: [tag, attrs] or [[tag, attrs], ...]
+  const renderNode = (n) => {
+    if (!Array.isArray(n)) return null;
+    const [tag, attrs = {}, children] = n;
+    const cleanAttrs = {};
+    for (const [k, v] of Object.entries(attrs)) {
+      const reactKey = k.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+      cleanAttrs[reactKey] = v;
+    }
+    return React.createElement(tag, cleanAttrs, children ? children.map(renderNode) : null);
+  };
+  
+  // Lucide icon format is usually: [ ["path", {d: "..."}], ["circle", {...}] ]
+  if (Array.isArray(node[0])) {
+    return (
+      <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"
+        fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"
+        strokeLinejoin="round" className={className}>
+        {node.map(renderNode)}
+      </svg>
+    );
+  }
+  
+  // Or: [tag, attrs, children]
+  return (
+    <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"
+      fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"
+      strokeLinejoin="round" className={className}>
+      {renderNode(node)}
+    </svg>
+  );
+}
+
+/* ============ CONSTANTS ============ */
+const TELEGRAM_URL = "https://t.me/+u6apxXD7OWY0ZDA1";
+const CONTACT_URL = "https://t.me/ukgviptm";
+
+const DEFAULT_SETTINGS = {
+  enabled: true, useGPU: true, targetFps: 8, maxOutputHeight: 540,
+  brightness: 100, contrast: 100, sharpness: 0, defaultFacing: "environment"
+};
+
+function loadSettings() {
+  try {
+    const raw = localStorage.getItem("fogclear.settings");
+    if (!raw) return { ...DEFAULT_SETTINGS };
+    return { ...DEFAULT_SETTINGS, ...JSON.parse(raw) };
+  } catch { return { ...DEFAULT_SETTINGS }; }
+}
+function saveSettings(s) {
+  try { localStorage.setItem("fogclear.settings", JSON.stringify(s)); } catch {}
+}
+
+/* ============ AI WORKER (inline via Blob) ============ */
+function createAIWorker() {
+  const workerCode = `
+    importScripts("https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.min.js");
+    const SIZE = 256, PLANE = SIZE * SIZE, LEVELS = 8;
+    ort.env.wasm.wasmPaths = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/";
+    ort.env.wasm.numThreads = 1;
+    ort.env.logLevel = "error";
+
+    let session = null, inputName = "", outputName = "", busy = false;
+
+    function clampByte(v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
+
+    async function fetchModel(url, onProgress) {
+      const res = await fetch(url, { cache: "force-cache" });
+      if (!res.ok) throw new Error("Model fetch failed: HTTP " + res.status + " (" + url + ")");
+      const ct = res.headers.get("content-type") || "";
+      if (ct.includes("text/html")) throw new Error("Model URL returned HTML, not ONNX. Check file path: " + url);
+      const total = Number(res.headers.get("content-length") || 0);
+      const reader = res.body.getReader();
+      const chunks = []; let loaded = 0, last = 0;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          chunks.push(value); loaded += value.byteLength;
+          if (performance.now() - last > 100) { last = performance.now(); onProgress(loaded, total); }
+        }
+      }
+      const bytes = new Uint8Array(loaded); let off = 0;
+      for (const c of chunks) { bytes.set(c, off); off += c.byteLength; }
+      onProgress(loaded, total || loaded);
+      if (bytes.byteLength < 1e6) throw new Error("Model too small (" + bytes.byteLength + " bytes). Check file.");
+      return bytes;
+    }
+
+    async function init(modelUrl, useGPU) {
+      const bytes = await fetchModel(modelUrl, (l, t) => postMessage({ type: "progress", loaded: l, total: t }));
+      const hasGPU = useGPU && navigator.gpu;
+      let provider = "wasm";
+      try {
+        if (hasGPU) {
+          try {
+            session = await ort.InferenceSession.create(bytes, { executionProviders: ["webgpu","wasm"], graphOptimizationLevel: "all" });
+            provider = "webgpu+wasm";
+          } catch {
+            session = await ort.InferenceSession.create(bytes, { executionProviders: ["wasm"], graphOptimizationLevel: "all" });
+            provider = "wasm (WebGPU fallback)";
+          }
+        } else {
+          session = await ort.InferenceSession.create(bytes, { executionProviders: ["wasm"], graphOptimizationLevel: "all" });
+          provider = useGPU ? "wasm (no WebGPU)" : "wasm";
+        }
+      } catch (e) { throw new Error("Session create failed: " + (e.message || e)); }
+      inputName = session.inputNames[0];
+      outputName = session.outputNames[0];
+      postMessage({ type: "ready", provider, inputName, outputName });
+    }
+
+    function applyCurves(source, param, width, height) {
+      const src = source.data, dst = new Uint8ClampedArray(src.length);
+      const u0 = new Int32Array(width), u1 = new Int32Array(width), fu = new Float32Array(width);
+      const v0 = new Int32Array(height), v1 = new Int32Array(height), fv = new Float32Array(height);
+      for (let x = 0; x < width; x++) {
+        const u = width > 1 ? (x / (width - 1)) * (SIZE - 1) : 0;
+        const i = Math.floor(u); u0[x] = i; u1[x] = Math.min(i + 1, SIZE - 1); fu[x] = u - i;
+      }
+      for (let y = 0; y < height; y++) {
+        const v = height > 1 ? (y / (height - 1)) * (SIZE - 1) : 0;
+        const i = Math.floor(v); v0[y] = i; v1[y] = Math.min(i + 1, SIZE - 1); fv[y] = v - i;
+      }
+      const depthScale = LEVELS - 1;
+      for (let y = 0; y < height; y++) {
+        const row = y * width;
+        const rv0 = v0[y] * SIZE, rv1 = v1[y] * SIZE;
+        const wy1 = fv[y], wy0 = 1 - wy1;
+        for (let x = 0; x < width; x++) {
+          const p = (row + x) * 4;
+          const rIn = src[p], gIn = src[p+1], bIn = src[p+2];
+          const wx1 = fu[x], wx0 = 1 - wx1;
+          const w00 = wy0*wx0, w01 = wy0*wx1, w10 = wy1*wx0, w11 = wy1*wx1;
+          const i00 = rv0 + u0[x], i01 = rv0 + u1[x], i10 = rv1 + u0[x], i11 = rv1 + u1[x];
+          let rOut = 0, gOut = 0, bOut = 0;
+          for (let ci = 0; ci < 3; ci++) {
+            const px = ci === 0 ? rIn : ci === 1 ? gIn : bIn;
+            const d = (px * depthScale) / 255;
+            const d0 = Math.min(Math.floor(d), LEVELS - 1);
+            const d1 = Math.min(d0 + 1, LEVELS - 1);
+            const fd = d - d0;
+            for (let c = 0; c < 3; c++) {
+              const base = (c*3 + ci) * LEVELS;
+              const p0 = (base + d0) * PLANE, p1 = (base + d1) * PLANE;
+              const s0 = param[p0+i00]*w00 + param[p0+i01]*w01 + param[p0+i10]*w10 + param[p0+i11]*w11;
+              const s1 = param[p1+i00]*w00 + param[p1+i01]*w01 + param[p1+i10]*w10 + param[p1+i11]*w11;
+              const s = s0*(1-fd) + s1*fd;
+              if (c === 0) rOut += s; else if (c === 1) gOut += s; else bOut += s;
+            }
+          }
+          dst[p] = clampByte((Math.min(1,Math.max(-1,rOut))*0.5+0.5)*255);
+          dst[p+1] = clampByte((Math.min(1,Math.max(-1,gOut))*0.5+0.5)*255);
+          dst[p+2] = clampByte((Math.min(1,Math.max(-1,bOut))*0.5+0.5)*255);
+          dst[p+3] = 255;
+        }
+      }
+      return dst;
+    }
+
+    function applyBC(data, brightness, contrast) {
+      if (brightness === 100 && contrast === 100) return;
+      const b = brightness/100, c = contrast/100;
+      for (let i = 0; i < data.length; i += 4) {
+        for (let k = 0; k < 3; k++) {
+          let v = (data[i+k] - 128) * c + 128;
+          v *= b;
+          data[i+k] = clampByte(v);
+        }
+      }
+    }
+
+    function applySharp(data, w, h, sharpness) {
+      if (sharpness <= 0 || w < 3 || h < 3) return;
+      const amount = Math.min(100, Math.max(0, sharpness)) / 100;
+      const copy = new Uint8ClampedArray(data);
+      for (let y = 1; y < h-1; y++) {
+        for (let x = 1; x < w-1; x++) {
+          const i = (y*w + x) * 4;
+          for (let c = 0; c < 3; c++) {
+            const center = copy[i+c];
+            const blur = (copy[i-w*4+c] + copy[i+w*4+c] + copy[i-4+c] + copy[i+4+c]) / 4;
+            data[i+c] = clampByte(center + amount * (center - blur));
+          }
+        }
+      }
+    }
+
+    async function handleFrame(msg) {
+      const bitmap = msg.bitmap, post = msg.post;
+      if (!session) { bitmap.close(); postMessage({ type: "frameError", error: "No AI session" }); return; }
+      if (busy) { bitmap.close(); return; }
+      busy = true;
+      const started = performance.now();
+      try {
+        const inCanvas = new OffscreenCanvas(SIZE, SIZE);
+        const inCtx = inCanvas.getContext("2d", { willReadFrequently: true });
+        inCtx.drawImage(bitmap, 0, 0, SIZE, SIZE);
+        const px = inCtx.getImageData(0, 0, SIZE, SIZE).data;
+        const input = new Float32Array(3 * PLANE);
+        for (let i = 0; i < PLANE; i++) {
+          const j = i * 4;
+          input[i] = px[j]/127.5 - 1;
+          input[PLANE+i] = px[j+1]/127.5 - 1;
+          input[2*PLANE+i] = px[j+2]/127.5 - 1;
+        }
+        const tensor = new ort.Tensor("float32", input, [1, 3, SIZE, SIZE]);
+        const results = await session.run({ [inputName]: tensor });
+        const out = results[outputName];
+        if (!out || out.dims[1] !== 72) throw new Error("Bad output shape: " + JSON.stringify(out?.dims));
+        const param = out.data;
+
+        const maxH = post.maxOutputHeight > 0 ? post.maxOutputHeight : bitmap.height;
+        const scale = Math.min(1, maxH / bitmap.height);
+        const tw = Math.max(1, Math.round(bitmap.width * scale));
+        const th = Math.max(1, Math.round(bitmap.height * scale));
+
+        const outCanvas = new OffscreenCanvas(tw, th);
+        const outCtx = outCanvas.getContext("2d", { willReadFrequently: true });
+        outCtx.drawImage(bitmap, 0, 0, tw, th);
+        const img = outCtx.getImageData(0, 0, tw, th);
+        const curved = applyCurves(img, param, tw, th);
+        applyBC(curved, post.brightness, post.contrast);
+        applySharp(curved, tw, th, post.sharpness);
+        img.data.set(curved);
+        outCtx.putImageData(img, 0, 0);
+        const outBitmap = outCanvas.transferToImageBitmap();
+        bitmap.close();
+        postMessage({ type: "frame", bitmap: outBitmap, inferenceMs: Math.round(performance.now() - started) }, [outBitmap]);
+      } catch (e) {
+        bitmap.close();
+        postMessage({ type: "frameError", error: e.message || String(e) });
+      } finally { busy = false; }
+    }
+
+    onmessage = async (e) => {
+      const m = e.data;
+      if (m.type === "init") {
+        try { await init(m.modelUrl, m.useGPU); }
+        catch (err) { postMessage({ type: "error", error: err.message || String(err) }); }
+      } else if (m.type === "frame") { await handleFrame(m); }
+      else if (m.type === "dispose" && session) { try { await session.release?.(); } catch {} session = null; }
+    };
+  `;
+  const blob = new Blob([workerCode], { type: "application/javascript" });
+  return new Worker(URL.createObjectURL(blob));
+}
+
+/* ============ UI COMPONENTS ============ */
+
+function EnginePill({ engine, enabled }) {
+  let text = "AI OFF", dot = "bg-slate-500", tone = "border-white/10 bg-white/5 text-slate-300";
+  if (enabled) {
+    if (engine.status === "loading") { text = engine.progress >= 0 ? `AI ${engine.progress}%` : "AI LOADING"; dot = "bg-cyan-400 animate-pulse"; tone = "border-cyan-400/20 bg-cyan-400/10 text-cyan-200"; }
+    else if (engine.status === "ready") { text = "AI READY"; dot = "bg-emerald-400"; tone = "border-emerald-400/20 bg-emerald-400/10 text-emerald-200"; }
+    else if (engine.status === "error") { text = "AI ERROR"; dot = "bg-rose-400"; tone = "border-rose-400/20 bg-rose-400/10 text-rose-200"; }
+    else { text = "AI IDLE"; }
+  }
+  return (
+    <span className={`inline-flex items-center gap-2 rounded-full border px-2.5 py-1 text-[10px] font-semibold ${tone}`} title={engine.error || text}>
+      <span className={`h-1.5 w-1.5 rounded-full ${dot}`} />
+      {text}
+    </span>
+  );
+}
+
+function Toggle({ checked, onChange, label }) {
+  return (
+    <button type="button" role="switch" aria-checked={checked} aria-label={label}
+      onClick={() => onChange(!checked)}
+      className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full border transition ${checked ? "border-cyan-400/60 bg-cyan-400/20" : "border-white/10 bg-white/5"}`}>
+      <span className={`inline-block h-5 w-5 rounded-full bg-white shadow transition-transform ${checked ? "translate-x-6" : "translate-x-1"}`} />
+    </button>
+  );
+}
+
+function Slider({ label, value, min, max, step = 1, suffix, onChange }) {
+  return (
+    <label className="block">
+      <div className="mb-2 flex items-center justify-between gap-3 text-sm">
+        <span className="text-slate-300">{label}</span>
+        <span className="font-mono text-xs text-cyan-300">{value}{suffix}</span>
+      </div>
+      <input type="range" min={min} max={max} step={step} value={value}
+        onChange={(e) => onChange(Number(e.target.value))}
+        className="h-2 w-full cursor-pointer appearance-none rounded-full bg-white/10" />
+    </label>
+  );
+}
+
+/* ============ CAMERA HOOK ============ */
+
+function useCamera(initialFacing) {
+  const videoRef = useRef(null);
+  const streamRef = useRef(null);
+  const facingRef = useRef(initialFacing);
+  const [state, setState] = useState({ status: "idle", error: null, facing: initialFacing });
+
+  const cleanup = useCallback(() => {
+    const s = streamRef.current; streamRef.current = null;
+    if (s) for (const t of s.getTracks()) { t.onended = null; t.stop(); }
+    if (videoRef.current) { try { videoRef.current.pause(); } catch {} videoRef.current.srcObject = null; }
+  }, []);
+
+  const start = useCallback(async (facing) => {
+    const f = facing || facingRef.current;
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setState({ status: "error", error: "Camera API not available. Use HTTPS or localhost.", facing: f });
+      return;
+    }
+    cleanup();
+    facingRef.current = f;
+    setState({ status: "requesting", error: null, facing: f });
+    try {
+      let stream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: false,
+          video: { facingMode: f === "environment" ? { ideal: "environment" } : { ideal: "user" },
+                   width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30, max: 30 } }
+        });
+      } catch (e) {
+        if (e.name === "OverconstrainedError") stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: true });
+        else throw e;
+      }
+      streamRef.current = stream;
+      const video = videoRef.current;
+      if (!video) throw new Error("Video element not mounted");
+      video.srcObject = stream; video.muted = true; video.playsInline = true;
+      await video.play();
+      setState({ status: "active", error: null, facing: f });
+    } catch (e) {
+      cleanup();
+      const msg = e.name === "NotAllowedError" ? "Camera permission denied. Allow camera in browser settings and retry."
+        : e.name === "NotFoundError" ? "No camera found on this device."
+        : e.name === "NotReadableError" ? "Camera in use by another app. Close it and retry."
+        : e.name === "SecurityError" ? "Camera requires HTTPS or localhost."
+        : (e.message || "Camera failed to start.");
+      setState({ status: "error", error: msg, facing: f });
+    }
+  }, [cleanup]);
+
+  const stop = useCallback(() => {
+    cleanup();
+    setState((p) => ({ status: "idle", error: null, facing: p.facing }));
+  }, [cleanup]);
+
+  const switchCamera = useCallback(async () => {
+    const next = facingRef.current === "environment" ? "user" : "environment";
+    await start(next);
+  }, [start]);
+
+  useEffect(() => () => cleanup(), [cleanup]);
+
+  return { videoRef, state, start, stop, switchCamera };
+}
+
+/* ============ CAMERA STAGE ============ */
+
+function CameraStage({ settings, updateSettings, engine, appRefs, variant = "home" }) {
+  const camera = useCamera(settings.defaultFacing);
+  const { videoRef } = camera;
+  const containerRef = useRef(null);
+  const canvasRef = useRef(null);
+  const [viewMode, setViewMode] = useState("enhanced");
+  const [split, setSplit] = useState(50);
+  const [hasFrame, setHasFrame] = useState(false);
+  const [fullscreen, setFullscreen] = useState(false);
+  const [pseudoFs, setPseudoFs] = useState(false);
+
+  const aiReady = settings.enabled && engine.status === "ready";
+  const effectiveMode = aiReady ? viewMode : "original";
+  const isFull = fullscreen || pseudoFs;
+  const isLive = variant === "live";
+
+  useEffect(() => {
+    appRefs.frameHandlerRef.current = (frame) => {
+      const canvas = canvasRef.current;
+      if (!canvas) { frame.bitmap.close(); return; }
+      const ctx = canvas.getContext("2d");
+      if (!ctx) { frame.bitmap.close(); return; }
+      canvas.width = frame.bitmap.width;
+      canvas.height = frame.bitmap.height;
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "high";
+      ctx.drawImage(frame.bitmap, 0, 0);
+      frame.bitmap.close();
+      setHasFrame(true);
+    };
+    return () => { appRefs.frameHandlerRef.current = null; };
+  }, [appRefs]);
+
+  useEffect(() => {
+    if (camera.state.status !== "active") setHasFrame(false);
+  }, [camera.state.status]);
+
+  useEffect(() => {
+    let raf = 0;
+    const loop = () => {
+      const v = videoRef.current;
+      if (v && camera.state.status === "active" && effectiveMode !== "original") {
+        appRefs.processFrame(v);
+      }
+      raf = requestAnimationFrame(loop);
+    };
+    raf = requestAnimationFrame(loop);
+    return () => cancelAnimationFrame(raf);
+  }, [camera.state.status, effectiveMode, appRefs, videoRef]);
+
+  useEffect(() => {
+    const onChange = () => { setFullscreen(Boolean(document.fullscreenElement)); if (!document.fullscreenElement) setPseudoFs(false); };
+    document.addEventListener("fullscreenchange", onChange);
+    return () => document.removeEventListener("fullscreenchange", onChange);
+  }, []);
+
+  useEffect(() => { document.body.style.overflow = pseudoFs ? "hidden" : ""; return () => { document.body.style.overflow = ""; }; }, [pseudoFs]);
+
+  const toggleFs = async () => {
+    if (document.fullscreenElement) { try { await document.exitFullscreen(); } catch {} return; }
+    if (pseudoFs) { setPseudoFs(false); return; }
+    const el = containerRef.current;
+    if (el?.requestFullscreen) { try { await el.requestFullscreen(); return; } catch {} }
+    setPseudoFs(true);
+  };
+
+  const handleStop = () => { camera.stop(); setHasFrame(false); if (document.fullscreenElement) document.exitFullscreen().catch(() => {}); setPseudoFs(false); };
+
+  const startBtn = (
+    <button type="button" onClick={() => camera.start()} disabled={camera.state.status === "requesting"}
+      className="inline-flex items-center gap-2 rounded-2xl bg-cyan-400 px-5 py-3 text-sm font-bold text-slate-950 glow hover:bg-cyan-300 disabled:opacity-60">
+      {camera.state.status === "requesting" ? <Icon name="Loader2" className="h-4 w-4 animate-spin" /> : <Icon name="Camera" className="h-4 w-4" />}
+      {camera.state.status === "requesting" ? "Requesting..." : "START CAMERA"}
+    </button>
+  );
+
+  return (
+    <div ref={containerRef} className={`overflow-hidden border border-white/10 bg-black shadow-2xl ${isFull ? "fixed inset-0 z-[80] flex h-screen w-screen flex-col rounded-none border-0" : "glass rounded-3xl"}`}>
+      <div className={`relative w-full overflow-hidden bg-black ${isFull ? "min-h-0 flex-1" : "aspect-video"}`}>
+        <video ref={videoRef} muted playsInline autoPlay className={`absolute inset-0 h-full w-full ${isFull ? "object-contain" : "object-cover"}`} />
+        <canvas ref={canvasRef} className={`absolute inset-0 h-full w-full transition-opacity ${isFull ? "object-contain" : "object-cover"} ${effectiveMode === "original" ? "opacity-0" : "opacity-100"}`}
+          style={{ clipPath: effectiveMode === "split" ? `inset(0 0 0 ${Math.min(100, Math.max(0, split))}%)` : undefined }} />
+
+        {camera.state.status === "idle" && (
+          <div className="absolute inset-0 flex flex-col items-center justify-center gap-4 bg-slate-950/60 p-4 text-center backdrop-blur-sm">
+            <div className="flex h-14 w-14 items-center justify-center rounded-2xl border border-cyan-400/30 bg-cyan-400/10 text-cyan-300"><Icon name="Video" className="h-7 w-7" /></div>
+            <div>
+              <p className="text-sm font-semibold text-white">Camera is off</p>
+              <p className="mt-1 max-w-xs text-xs text-slate-400">Press START CAMERA. The original feed stays available.</p>
+            </div>
+            {startBtn}
+          </div>
+        )}
+
+        {camera.state.status === "requesting" && (
+          <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-slate-950/60 p-4 text-center backdrop-blur-sm">
+            <Icon name="Loader2" className="h-8 w-8 animate-spin text-cyan-300" />
+            <p className="text-sm text-slate-200">Waiting for camera permission...</p>
+          </div>
+        )}
+
+        {camera.state.status === "error" && (
+          <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-slate-950/80 p-5 text-center backdrop-blur-sm">
+            <Icon name="AlertTriangle" className="h-8 w-8 text-rose-300" />
+            <p className="max-w-sm text-sm leading-6 text-rose-100">{camera.state.error}</p>
+            <button type="button" onClick={() => camera.start()} className="inline-flex items-center gap-2 rounded-xl bg-white/10 px-4 py-2.5 text-sm font-semibold text-white hover:bg-white/15">
+              <Icon name="RefreshCw" className="h-4 w-4" /> Retry Camera
+            </button>
+          </div>
+        )}
+
+        {camera.state.status === "active" && !hasFrame && aiReady && (
+          <div className="absolute left-3 top-3 rounded-full border border-cyan-400/20 bg-slate-950/70 px-3 py-1.5 text-[10px] font-semibold text-cyan-200 backdrop-blur">Processing first AI frame...</div>
+        )}
+
+        {effectiveMode === "split" && (
+          <>
+            <div className="pointer-events-none absolute left-3 top-3 rounded-full bg-black/55 px-3 py-1.5 text-[10px] font-semibold text-white backdrop-blur">ORIGINAL</div>
+            <div className="pointer-events-none absolute right-3 top-3 rounded-full bg-cyan-500/80 px-3 py-1.5 text-[10px] font-semibold text-slate-950 backdrop-blur">AI ENHANCED</div>
+            <input type="range" min={0} max={100} value={split} onChange={(e) => setSplit(Number(e.target.value))}
+              className="absolute bottom-4 left-1/2 z-10 h-2 w-[70%] -translate-x-1/2 cursor-ew-resize appearance-none rounded-full bg-white/30" />
+          </>
+        )}
+
+        {isFull && (
+          <button type="button" onClick={toggleFs} className="absolute right-3 top-3 z-20 inline-flex items-center gap-2 rounded-xl bg-black/60 px-3 py-2 text-xs font-semibold text-white backdrop-blur hover:bg-black/80">
+            <Icon name="Minimize" className="h-4 w-4" /> Exit
+          </button>
+        )}
+      </div>
+
+      <div className={`flex flex-col gap-3 border-t border-white/10 bg-slate-950/70 p-3 sm:p-4 ${isFull ? "safe-bottom" : ""}`}>
+        <div className="flex flex-wrap items-center gap-2">
+          {camera.state.status === "active" ? (
+            <>
+              <button type="button" onClick={handleStop} className="inline-flex items-center gap-2 rounded-xl bg-rose-500/15 px-3 py-2 text-xs font-semibold text-rose-200 hover:bg-rose-500/25">
+                <Icon name="Square" className="h-4 w-4" /> STOP
+              </button>
+              <button type="button" onClick={() => camera.switchCamera()} className="inline-flex items-center gap-2 rounded-xl bg-white/5 px-3 py-2 text-xs font-semibold text-slate-200 hover:bg-white/10">
+                <Icon name="SwitchCamera" className="h-4 w-4" /> {camera.state.facing === "environment" ? "Front" : "Rear"}
+              </button>
+            </>
+          ) : startBtn}
+
+          <button type="button" onClick={toggleFs} className="ml-auto inline-flex items-center gap-2 rounded-xl bg-white/5 px-3 py-2 text-xs font-semibold text-slate-200 hover:bg-white/10">
+            {isFull ? <Icon name="Minimize" className="h-4 w-4" /> : <Icon name="Maximize" className="h-4 w-4" />} {isFull ? "Exit" : "Full"}
+          </button>
+          <EnginePill engine={engine} enabled={settings.enabled} />
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="inline-flex rounded-xl border border-white/10 bg-white/5 p-1">
+            {["original", "enhanced"].map((m) => (
+              <button key={m} type="button" onClick={() => setViewMode(m)}
+                className={`rounded-lg px-3 py-1.5 text-xs font-semibold ${viewMode === m ? (m === "enhanced" ? "bg-cyan-400 text-slate-950" : "bg-white/10 text-white") : "text-slate-400 hover:text-white"}`}>
+                {m === "original" ? "Original" : "Enhanced"}
+              </button>
+            ))}
+            {isLive && (
+              <button type="button" onClick={() => setViewMode("split")}
+                className={`rounded-lg px-3 py-1.5 text-xs font-semibold ${viewMode === "split" ? "bg-cyan-400 text-slate-950" : "text-slate-400 hover:text-white"}`}>Compare</button>
+            )}
+          </div>
+          {isLive && (
+            <div className="ml-auto flex items-center gap-2 rounded-xl border border-white/10 bg-white/5 px-3 py-2">
+              <Icon name="Sparkles" className="h-3.5 w-3.5 text-cyan-300" />
+              <span className="text-xs text-slate-300">AI</span>
+              <Toggle checked={settings.enabled} onChange={(v) => updateSettings({ enabled: v })} label="AI" />
+            </div>
+          )}
+        </div>
+
+        {engine.status === "loading" && settings.enabled && (
+          <div className="rounded-xl border border-cyan-400/20 bg-cyan-400/5 p-3">
+            <div className="mb-2 flex items-center justify-between text-xs text-cyan-200">
+              <span className="inline-flex items-center gap-2"><Icon name="Loader2" className="h-3.5 w-3.5 animate-spin" /> Loading AI model...</span>
+              <span>{engine.progress >= 0 ? `${engine.progress}%` : "connecting"}</span>
+            </div>
+            <div className="h-1.5 overflow-hidden rounded-full bg-white/10">
+              <div className="h-full rounded-full bg-cyan-400 transition-all" style={{ width: engine.progress >= 0 ? `${Math.min(100, engine.progress)}%` : "35%" }} />
+            </div>
+          </div>
+        )}
+
+        {engine.status === "error" && settings.enabled && (
+          <div className="rounded-xl border border-rose-500/20 bg-rose-500/10 p-3 text-xs leading-5 text-rose-100">
+            <div className="flex items-start gap-2">
+              <Icon name="AlertTriangle" className="mt-0.5 h-4 w-4 shrink-0 text-rose-300" />
+              <div>
+                <p className="font-semibold">AI engine unavailable</p>
+                <p className="mt-1 break-words">{engine.error}</p>
+                <p className="mt-1 text-rose-200/80">Original camera feed still works. AI not active.</p>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {isLive && (
+          <div className="grid grid-cols-2 gap-2 text-xs sm:grid-cols-4">
+            <div className="rounded-xl border border-white/10 bg-white/5 p-2.5"><p className="text-slate-500">AI FPS</p><p className="mt-0.5 font-mono text-cyan-300">{engine.fps.toFixed(1)}</p></div>
+            <div className="rounded-xl border border-white/10 bg-white/5 p-2.5"><p className="text-slate-500">Inference</p><p className="mt-0.5 font-mono text-cyan-300">{engine.inferenceMs > 0 ? `${engine.inferenceMs} ms` : "—"}</p></div>
+            <div className="rounded-xl border border-white/10 bg-white/5 p-2.5"><p className="text-slate-500">Frames</p><p className="mt-0.5 font-mono text-cyan-300">{engine.frames}</p></div>
+            <div className="rounded-xl border border-white/10 bg-white/5 p-2.5"><p className="text-slate-500">Provider</p><p className="mt-0.5 truncate font-mono text-cyan-300">{engine.provider || "—"}</p></div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/* ============ PAGES ============ */
+
+function HomePage({ settings, updateSettings, engine, appRefs }) {
+  return (
+    <div className="mx-auto max-w-5xl">
+      <div className="mb-5 text-center">
+        <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-2xl border border-cyan-400/30 bg-cyan-400/10 text-cyan-300 glow"><Icon name="Eye" className="h-6 w-6" /></div>
+        <p className="text-[11px] font-semibold uppercase tracking-[0.3em] text-cyan-300/80">FogClear AI</p>
+        <h1 className="mt-2 text-3xl font-semibold tracking-tight text-white sm:text-4xl">See the Road More Clearly.</h1>
+      </div>
+      <CameraStage settings={settings} updateSettings={updateSettings} engine={engine} appRefs={appRefs} variant="home" />
+      <p className="mx-auto mt-4 max-w-3xl text-center text-[11px] leading-5 text-slate-500">
+        AI-enhanced visibility is an assistance feature only. It cannot recover information the camera sensor did not capture and cannot guarantee road safety. Always drive carefully.
+      </p>
+    </div>
+  );
+}
+
+function LiveCameraPage({ settings, updateSettings, engine, appRefs }) {
+  return (
+    <div className="mx-auto max-w-6xl">
+      <div className="mb-6">
+        <p className="text-[11px] font-semibold uppercase tracking-[0.28em] text-cyan-300/80">Live processing</p>
+        <h1 className="mt-2 text-2xl font-semibold text-white sm:text-3xl">Live Camera</h1>
+        <p className="mt-2 max-w-3xl text-sm leading-6 text-slate-400">Original and AI output kept separate. Use Compare to see before/after split.</p>
+      </div>
+      <CameraStage settings={settings} updateSettings={updateSettings} engine={engine} appRefs={appRefs} variant="live" />
+    </div>
+  );
+}
+
+function AISettingsPage({ settings, updateSettings, engine, resetSettings, reloadEngine }) {
+  const QUALITY = [
+    { v: 360, l: "360p — fastest" }, { v: 480, l: "480p — fast" }, { v: 540, l: "540p — balanced" },
+    { v: 720, l: "720p — higher quality" }, { v: 1080, l: "1080p — highest" }, { v: 0, l: "Original size" }
+  ];
+  return (
+    <div className="mx-auto max-w-5xl">
+      <div className="mb-6">
+        <p className="text-[11px] font-semibold uppercase tracking-[0.28em] text-cyan-300/80">Engine control</p>
+        <h1 className="mt-2 text-2xl font-semibold text-white sm:text-3xl">AI Settings</h1>
+        <p className="mt-2 max-w-3xl text-sm leading-6 text-slate-400">DehazeFormer-MCT runs at 256×256. Output resolution below controls full-frame curve application.</p>
+      </div>
+
+      <div className="grid gap-4 lg:grid-cols-2">
+        <div className="glass rounded-2xl p-4 sm:p-5">
+          <div className="flex items-center justify-between gap-4">
+            <div><h2 className="text-sm font-semibold text-white">AI enhancement</h2><p className="mt-1 text-xs text-slate-400">Turn neural dehazing on/off.</p></div>
+            <Toggle checked={settings.enabled} onChange={(v) => updateSettings({ enabled: v })} label="AI" />
+          </div>
+          <div className="mt-4 flex items-center justify-between gap-4 border-t border-white/10 pt-4">
+            <div><h2 className="text-sm font-semibold text-white">GPU acceleration</h2><p className="mt-1 text-xs text-slate-400">Requests WebGPU with WASM fallback.</p></div>
+            <Toggle checked={settings.useGPU} onChange={(v) => updateSettings({ useGPU: v })} label="GPU" />
+          </div>
+        </div>
+
+        <div className="glass rounded-2xl p-4 sm:p-5">
+          <h2 className="text-sm font-semibold text-white">Model status</h2>
+          <dl className="mt-3 space-y-2 text-xs">
+            <div className="flex justify-between gap-3"><dt className="text-slate-500">Status</dt><dd className="font-medium text-slate-200">{engine.status}</dd></div>
+            <div className="flex justify-between gap-3"><dt className="text-slate-500">Progress</dt><dd className="font-mono text-cyan-300">{engine.progress >= 0 ? `${Math.round(engine.progress)}%` : "—"}</dd></div>
+            <div className="flex justify-between gap-3"><dt className="text-slate-500">Provider</dt><dd className="max-w-[60%] truncate text-right font-mono text-cyan-300">{engine.provider || "—"}</dd></div>
+          </dl>
+          {engine.status === "error" && (
+            <div className="mt-4 rounded-xl border border-rose-500/25 bg-rose-500/10 p-3 text-xs text-rose-100">
+              <p className="break-words">{engine.error}</p>
+              <p className="mt-1 text-rose-200/80">Make sure <code className="rounded bg-black/30 px-1">dehazeformer_base.onnx</code> is in the same folder as this file.</p>
+              <button type="button" onClick={() => reloadEngine()} className="mt-2 inline-flex items-center gap-2 rounded-lg bg-white/10 px-3 py-1.5 text-xs font-semibold text-white hover:bg-white/15"><Icon name="RefreshCw" className="h-3.5 w-3.5" /> Retry</button>
+            </div>
+          )}
+        </div>
+
+        <div className="glass rounded-2xl p-4 sm:p-5">
+          <h2 className="text-sm font-semibold text-white">Performance</h2>
+          <div className="mt-4 space-y-4">
+            <Slider label="Processing FPS limit" value={settings.targetFps} min={1} max={30} suffix=" fps" onChange={(v) => updateSettings({ targetFps: v })} />
+            <label className="block">
+              <span className="mb-2 block text-sm text-slate-300">AI output resolution</span>
+              <select value={settings.maxOutputHeight} onChange={(e) => updateSettings({ maxOutputHeight: Number(e.target.value) })}
+                className="w-full rounded-xl border border-white/10 bg-slate-950 px-3 py-2.5 text-sm text-slate-100">
+                {QUALITY.map((o) => <option key={o.v} value={o.v}>{o.l}</option>)}
+              </select>
+            </label>
+          </div>
+        </div>
+
+        <div className="glass rounded-2xl p-4 sm:p-5">
+          <h2 className="text-sm font-semibold text-white">Display adjustments</h2>
+          <p className="mt-1 text-xs text-slate-400">Separate post-processing. Not the AI model.</p>
+          <div className="mt-4 space-y-4">
+            <Slider label="Brightness" value={settings.brightness} min={60} max={140} suffix="%" onChange={(v) => updateSettings({ brightness: v })} />
+            <Slider label="Contrast" value={settings.contrast} min={60} max={140} suffix="%" onChange={(v) => updateSettings({ contrast: v })} />
+            <Slider label="Sharpness" value={settings.sharpness} min={0} max={100} suffix="%" onChange={(v) => updateSettings({ sharpness: v })} />
+          </div>
+          <button type="button" onClick={resetSettings} className="mt-5 inline-flex items-center gap-2 rounded-xl border border-white/10 px-3 py-2 text-xs font-semibold text-slate-300 hover:bg-white/5">
+            <Icon name="RotateCcw" className="h-3.5 w-3.5" /> Reset AI Settings
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function GPSPage() {
+  const [state, setState] = useState({ status: "idle", lat: null, lon: null, acc: null, ts: null, error: null });
+
+  const request = () => {
+    if (!("geolocation" in navigator)) { setState((p) => ({ ...p, status: "error", error: "Geolocation not supported." })); return; }
+    if (!window.isSecureContext) { setState((p) => ({ ...p, status: "error", error: "Requires HTTPS or localhost." })); return; }
+    setState((p) => ({ ...p, status: "loading", error: null }));
+    navigator.geolocation.getCurrentPosition(
+      (pos) => setState({ status: "success", lat: pos.coords.latitude, lon: pos.coords.longitude, acc: pos.coords.accuracy, ts: pos.timestamp, error: null }),
+      (err) => setState({ status: "error", lat: null, lon: null, acc: null, ts: null,
+        error: err.code === 1 ? "Permission denied. Allow location in browser settings." : err.code === 2 ? "Location unavailable. GPS signal weak." : "Timeout. Move to open area." }),
+      { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 }
+    );
+  };
+
+  return (
+    <div className="mx-auto max-w-4xl">
+      <div className="mb-6">
+        <p className="text-[11px] font-semibold uppercase tracking-[0.28em] text-cyan-300/80">Browser geolocation</p>
+        <h1 className="mt-2 text-2xl font-semibold text-white sm:text-3xl">GPS & Location</h1>
+        <p className="mt-2 max-w-3xl text-sm leading-6 text-slate-400">Requested only when you press the button. Nothing transmitted or stored.</p>
+      </div>
+      <div className="grid gap-4 lg:grid-cols-3">
+        <div className="glass rounded-2xl p-4 sm:p-5 lg:col-span-2">
+          <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex items-center gap-3">
+              <span className="flex h-11 w-11 items-center justify-center rounded-2xl border border-cyan-400/25 bg-cyan-400/10 text-cyan-300"><Icon name="MapPin" className="h-5 w-5" /></span>
+              <div><h2 className="text-sm font-semibold text-white">Current location</h2><p className="text-xs text-slate-500">High-accuracy API</p></div>
+            </div>
+            <button type="button" onClick={request} disabled={state.status === "loading"}
+              className="inline-flex items-center justify-center gap-2 rounded-xl bg-cyan-400 px-4 py-2.5 text-sm font-bold text-slate-950 hover:bg-cyan-300 disabled:opacity-60">
+              {state.status === "loading" ? <Icon name="Loader2" className="h-4 w-4 animate-spin" /> : state.status === "success" ? <Icon name="RefreshCw" className="h-4 w-4" /> : <Icon name="MapPin" className="h-4 w-4" />}
+              {state.status === "loading" ? "Locating..." : state.status === "success" ? "Refresh" : "Allow & Get Location"}
+            </button>
+          </div>
+          {state.status === "loading" && (
+            <div className="mt-5 flex items-center gap-2 rounded-xl border border-cyan-400/20 bg-cyan-400/5 p-4 text-sm text-cyan-200">
+              <Icon name="Loader2" className="h-4 w-4 animate-spin" /> Waiting for GPS...
+            </div>
+          )}
+          {state.status === "success" && (
+            <dl className="mt-5 grid gap-3 sm:grid-cols-2">
+              <div className="rounded-2xl border border-white/10 bg-white/5 p-4"><dt className="text-xs text-slate-500">Latitude</dt><dd className="mt-1 font-mono text-xl text-cyan-300">{state.lat.toFixed(6)}</dd></div>
+              <div className="rounded-2xl border border-white/10 bg-white/5 p-4"><dt className="text-xs text-slate-500">Longitude</dt><dd className="mt-1 font-mono text-xl text-cyan-300">{state.lon.toFixed(6)}</dd></div>
+              <div className="rounded-2xl border border-white/10 bg-white/5 p-4"><dt className="text-xs text-slate-500">Accuracy</dt><dd className="mt-1 font-mono text-lg text-slate-100">± {state.acc.toFixed(0)} m</dd></div>
+              <div className="rounded-2xl border border-white/10 bg-white/5 p-4"><dt className="text-xs text-slate-500">Timestamp</dt><dd className="mt-1 text-sm text-slate-100">{new Date(state.ts).toLocaleString()}</dd></div>
+            </dl>
+          )}
+          {state.status === "error" && (
+            <div className="mt-5 rounded-xl border border-rose-500/25 bg-rose-500/10 p-4 text-sm text-rose-100">{state.error}</div>
+          )}
+          {state.status === "idle" && (
+            <p className="mt-5 rounded-xl border border-white/10 bg-white/5 p-4 text-sm text-slate-400">Press "Allow & Get Location" to trigger browser prompt.</p>
+          )}
+        </div>
+        <div className="glass rounded-2xl p-4 sm:p-5">
+          <h2 className="text-sm font-semibold text-white">Privacy</h2>
+          <ul className="mt-3 space-y-2 text-xs text-slate-400">
+            <li>• Coordinates stay in this tab</li><li>• No GPS upload</li><li>• No history stored</li><li>• Requires HTTPS or localhost</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function SafetyPage() {
+  const tips = [
+    ["Drive slowly in dense fog", "Reduce speed, increase reaction time."],
+    ["Maintain safe following distance", "Leave extra space. Braking is harder to judge."],
+    ["Avoid sudden braking", "Brake gently and early."],
+    ["Follow road markings carefully", "Use lane markings as references."],
+    ["Use appropriate vehicle lights", "Low-beam + fog lights. High beams reflect."],
+    ["Avoid unnecessary overtaking", "Never overtake without clear visibility."],
+  ];
+  return (
+    <div className="mx-auto max-w-5xl">
+      <div className="mb-6">
+        <p className="text-[11px] font-semibold uppercase tracking-[0.28em] text-cyan-300/80">Road safety</p>
+        <h1 className="mt-2 text-2xl font-semibold text-white sm:text-3xl">Road Safety Tips</h1>
+        <p className="mt-2 text-sm text-slate-400">Assistance feature only. Does not replace driver judgment.</p>
+      </div>
+      <div className="mb-5 flex items-start gap-3 rounded-2xl border border-amber-400/25 bg-amber-400/10 p-4 text-amber-100">
+        <Icon name="AlertTriangle" className="mt-0.5 h-5 w-5 shrink-0 text-amber-300" />
+        <div>
+          <p className="text-sm font-bold uppercase">Low visibility advisory</p>
+          <p className="mt-1 text-sm leading-6 text-amber-100/90">In fog: reduce speed, increase distance, use low-beam lights.</p>
+        </div>
+      </div>
+      <div className="grid gap-3 sm:grid-cols-2">
+        {tips.map(([title, body]) => (
+          <div key={title} className="glass rounded-2xl p-4">
+            <div className="flex items-start gap-3">
+              <span className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-cyan-400/20 bg-cyan-400/10 text-cyan-300"><Icon name="ShieldCheck" className="h-4 w-4" /></span>
+              <div><h2 className="text-sm font-semibold text-white">{title}</h2><p className="mt-1 text-xs leading-6 text-slate-400">{body}</p></div>
+            </div>
+          </div>
+        ))}
+      </div>
+      <div className="mt-5 rounded-2xl border border-rose-500/20 bg-rose-500/10 p-4 text-xs leading-6 text-rose-100">
+        AI-enhanced visibility is an assistance feature only. It cannot recover information that the camera sensor did not capture. It cannot guarantee road safety. Always drive carefully and follow traffic rules.
+      </div>
+    </div>
+  );
+}
+
+function AboutPage() {
+  return (
+    <div className="mx-auto max-w-5xl">
+      <div className="mb-6">
+        <p className="text-[11px] font-semibold uppercase tracking-[0.28em] text-cyan-300/80">About</p>
+        <h1 className="mt-2 text-2xl font-semibold text-white sm:text-3xl">About FogClear AI</h1>
+        <p className="mt-2 text-sm text-slate-400">On-device road visibility assistant using a real pretrained dehazing network.</p>
+      </div>
+      <div className="grid gap-4 lg:grid-cols-2">
+        <div className="glass rounded-2xl p-5">
+          <h2 className="text-sm font-semibold text-white">What it does</h2>
+          <p className="mt-3 text-sm leading-6 text-slate-400">Captures live camera frames, runs a DehazeFormer-MCT ONNX model in a Web Worker, applies predicted tone curves to full-resolution frame, shows result beside original.</p>
+        </div>
+        <div className="glass rounded-2xl p-5">
+          <h2 className="text-sm font-semibold text-white">Technology</h2>
+          <ul className="mt-3 space-y-2 text-sm text-slate-400">
+            <li>• React + Tailwind CSS (CDN)</li><li>• ONNX Runtime Web (WASM + optional WebGPU)</li><li>• Web Workers with OffscreenCanvas</li><li>• HTML5 getUserMedia</li><li>• Browser Geolocation API</li>
+          </ul>
+        </div>
+        <div className="glass rounded-2xl p-5">
+          <h2 className="text-sm font-semibold text-white">Limitations</h2>
+          <ul className="mt-3 space-y-2 text-sm text-slate-400">
+            <li>• Cannot recover uncaptured objects</li><li>• No vehicle/pedestrian detection</li><li>• No visibility measurement</li><li>• Performance depends on device</li>
+          </ul>
+        </div>
+        <div className="glass rounded-2xl p-5">
+          <h2 className="text-sm font-semibold text-white">Privacy</h2>
+          <ul className="mt-3 space-y-2 text-sm text-slate-400">
+            <li>• Frames processed locally</li><li>• No uploads</li><li>• No GPS transmission</li><li>• Permissions on user action only</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function SettingsPage({ settings, updateSettings, resetSettings }) {
+  return (
+    <div className="mx-auto max-w-4xl">
+      <div className="mb-6">
+        <p className="text-[11px] font-semibold uppercase tracking-[0.28em] text-cyan-300/80">Application</p>
+        <h1 className="mt-2 text-2xl font-semibold text-white sm:text-3xl">Settings</h1>
+        <p className="mt-2 text-sm text-slate-400">Saved locally only.</p>
+      </div>
+      <div className="glass rounded-2xl p-5">
+        <h2 className="text-sm font-semibold text-white">Camera</h2>
+        <label className="mt-4 block">
+          <span className="mb-2 block text-sm text-slate-300">Default camera</span>
+          <select value={settings.defaultFacing} onChange={(e) => updateSettings({ defaultFacing: e.target.value === "user" ? "user" : "environment" })}
+            className="w-full rounded-xl border border-white/10 bg-slate-950 px-3 py-2.5 text-sm text-slate-100">
+            <option value="environment">Rear / environment camera</option>
+            <option value="user">Front / user camera</option>
+          </select>
+        </label>
+        <button type="button" onClick={resetSettings} className="mt-5 inline-flex items-center gap-2 rounded-xl border border-rose-400/20 bg-rose-400/10 px-4 py-2.5 text-sm font-semibold text-rose-200 hover:bg-rose-400/20">
+          <Icon name="RotateCcw" className="h-4 w-4" /> Reset All Preferences
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function AppInfoPage() {
+  return (
+    <div className="mx-auto max-w-4xl">
+      <div className="mb-6">
+        <p className="text-[11px] font-semibold uppercase tracking-[0.28em] text-cyan-300/80">Information</p>
+        <h1 className="mt-2 text-2xl font-semibold text-white sm:text-3xl">App Information</h1>
+        <p className="mt-2 text-sm text-slate-400">Version, model, license, disclaimers.</p>
+      </div>
+      <div className="grid gap-4 lg:grid-cols-2">
+        <div className="glass rounded-2xl p-5">
+          <h2 className="text-sm font-semibold text-white">Version</h2>
+          <dl className="mt-3 space-y-2 text-sm">
+            <div className="flex justify-between gap-3"><dt className="text-slate-500">App</dt><dd className="text-slate-200">FogClear AI 1.0.0</dd></div>
+            <div className="flex justify-between gap-3"><dt className="text-slate-500">Model</dt><dd className="text-slate-200">DehazeFormer-MCT</dd></div>
+            <div className="flex justify-between gap-3"><dt className="text-slate-500">Runtime</dt><dd className="text-slate-200">ONNX Runtime Web</dd></div>
+          </dl>
+        </div>
+        <div className="glass rounded-2xl p-5">
+          <h2 className="text-sm font-semibold text-white">License</h2>
+          <p className="mt-3 text-sm leading-6 text-slate-400">DehazeFormer is MIT licensed. ONNX conversion by mlboydaisuke/DehazeFormer-MCT-OpenVINO. Original weights from IDKiro/DehazeFormer_Demo.</p>
+        </div>
+        <div className="glass rounded-2xl p-5">
+          <h2 className="text-sm font-semibold text-white">Safety</h2>
+          <p className="mt-3 text-xs leading-6 text-slate-400">AI-enhanced visibility is an assistance feature only. It cannot recover information that the camera sensor did not capture. It cannot guarantee road safety. Always drive carefully and follow traffic rules.</p>
+        </div>
+        <div className="glass rounded-2xl p-5">
+          <h2 className="text-sm font-semibold text-white">Community</h2>
+          <div className="mt-3 flex flex-col gap-2">
+            <a href={TELEGRAM_URL} target="_blank" rel="noopener noreferrer" className="rounded-xl bg-sky-500 px-4 py-2.5 text-center text-sm font-semibold text-white hover:bg-sky-400">Join Telegram Group</a>
+            <a href={CONTACT_URL} target="_blank" rel="noopener noreferrer" className="rounded-xl border border-sky-400/25 bg-sky-400/10 px-4 py-2.5 text-center text-sm font-semibold text-sky-200 hover:bg-sky-400/20">Contact Developer</a>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ============ SIDEBAR ============ */
+
+const MENU = [
+  { id: "home", label: "Home", icon: "Home" },
+  { id: "camera", label: "Live Camera", icon: "Video" },
+  { id: "ai-settings", label: "AI Settings", icon: "Sliders" },
+  { id: "gps", label: "GPS & Location", icon: "MapPin" },
+  { id: "safety", label: "Road Safety Tips", icon: "ShieldCheck" },
+  { id: "about", label: "About App", icon: "Info" },
+];
+const BOTTOM = [
+  { id: "settings", label: "Settings", icon: "Settings" },
+  { id: "info", label: "App Information", icon: "FileText" },
+];
+
+function Sidebar({ collapsed, onToggle, mobileOpen, onClose, page, setPage }) {
+  const navClass = (active) => `flex items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium transition-colors ${active ? "bg-cyan-400/10 text-cyan-200" : "text-slate-400 hover:bg-white/5 hover:text-slate-100"}`;
+  return (
+    <>
+      <div className={`fixed inset-0 z-40 bg-black/60 backdrop-blur-sm transition-opacity lg:hidden ${mobileOpen ? "opacity-100" : "pointer-events-none opacity-0"}`} onClick={onClose} />
+      <aside className={`fixed inset-y-0 left-0 z-50 flex flex-col border-r border-white/10 bg-[#050b18]/95 backdrop-blur-2xl transition-transform duration-300 lg:translate-x-0 ${collapsed ? "w-[72px]" : "w-64"} ${mobileOpen ? "translate-x-0" : "-translate-x-full"}`}>
+        <div className={`flex h-16 items-center border-b border-white/10 px-3 ${collapsed ? "justify-center" : "justify-between"}`}>
+          <button onClick={() => { setPage("home"); onClose(); }} className="flex items-center gap-2.5">
+            <span className="flex h-9 w-9 items-center justify-center rounded-xl border border-cyan-400/30 bg-cyan-400/10 text-cyan-300 glow"><Icon name="Eye" className="h-5 w-5" /></span>
+            {!collapsed && <span className="min-w-0 text-left"><span className="block truncate text-sm font-bold tracking-wide text-white">FOGCLEAR AI</span><span className="block truncate text-[10px] uppercase tracking-[0.2em] text-cyan-300/70">Road Visibility</span></span>}
+          </button>
+          <button onClick={onClose} className="rounded-lg p-2 text-slate-400 hover:bg-white/5 hover:text-white lg:hidden"><Icon name="X" className="h-5 w-5" /></button>
+        </div>
+        <nav className="no-sb flex-1 space-y-1 overflow-y-auto px-2 py-4">
+          {MENU.map((m) => (
+            <button key={m.id} onClick={() => { setPage(m.id); onClose(); }} title={collapsed ? m.label : undefined}
+              className={`${navClass(page === m.id)} ${collapsed ? "justify-center px-0" : ""} w-full`}>
+              <Icon name={m.icon} className="h-4 w-4 shrink-0" />{!collapsed && <span>{m.label}</span>}
+            </button>
+          ))}
+          <div className="my-4 h-px bg-white/10" />
+          {!collapsed ? (
+            <div className="rounded-2xl border border-sky-500/20 bg-sky-500/10 p-3">
+              <p className="px-1 text-[10px] font-semibold uppercase tracking-[0.2em] text-sky-300/70">Community</p>
+              <a href={TELEGRAM_URL} target="_blank" rel="noopener noreferrer" onClick={onClose} className="mt-2 flex w-full items-center justify-center gap-2 rounded-xl bg-sky-500 px-3 py-2.5 text-sm font-semibold text-white hover:bg-sky-400">
+                <Icon name="Send" className="h-4 w-4" /> Join Telegram
+              </a>
+              <a href={CONTACT_URL} target="_blank" rel="noopener noreferrer" onClick={onClose} className="mt-2 flex w-full items-center justify-center gap-2 rounded-xl border border-sky-400/25 bg-sky-400/10 px-3 py-2.5 text-sm font-medium text-sky-200 hover:bg-sky-400/20">
+                <Icon name="MessageCircle" className="h-4 w-4" /> Contact Developer
+              </a>
+            </div>
+          ) : (
+            <div className="space-y-2">
+              <a href={TELEGRAM_URL} target="_blank" rel="noopener noreferrer" title="Telegram" className="flex items-center justify-center rounded-xl bg-sky-500 p-2.5 text-white"><Icon name="Send" className="h-4 w-4" /></a>
+              <a href={CONTACT_URL} target="_blank" rel="noopener noreferrer" title="Contact" className="flex items-center justify-center rounded-xl border border-sky-400/25 bg-sky-400/10 p-2.5 text-sky-200"><Icon name="MessageCircle" className="h-4 w-4" /></a>
+            </div>
+          )}
+        </nav>
+        <div className="border-t border-white/10 px-2 py-3">
+          {BOTTOM.map((m) => (
+            <button key={m.id} onClick={() => { setPage(m.id); onClose(); }} title={collapsed ? m.label : undefined}
+              className={`${navClass(page === m.id)} ${collapsed ? "justify-center px-0" : ""} w-full`}>
+              <Icon name={m.icon} className="h-4 w-4 shrink-0" />{!collapsed && <span>{m.label}</span>}
+            </button>
+          ))}
+          <button onClick={onToggle} className="mt-2 hidden w-full items-center justify-center gap-2 rounded-xl border border-white/10 px-3 py-2 text-xs text-slate-400 hover:bg-white/5 hover:text-white lg:flex">
+            {collapsed ? <Icon name="ChevronRight" className="h-4 w-4" /> : <><Icon name="ChevronLeft" className="h-4 w-4" /> Collapse</>}
+          </button>
+        </div>
+      </aside>
+    </>
+  );
+}
+
+/* ============ APP ============ */
+
+function App() {
+  const [page, setPage] = useState("home");
+  const [collapsed, setCollapsed] = useState(() => localStorage.getItem("fogclear.sidebar") === "1");
+  const [mobileOpen, setMobileOpen] = useState(false);
+  const [settings, setSettings] = useState(loadSettings);
+  const [engine, setEngine] = useState({ status: "idle", progress: 0, provider: "", error: null, inferenceMs: 0, fps: 0, frames: 0 });
+
+  const settingsRef = useRef(settings);
+  const engineRef = useRef(engine);
+  const workerRef = useRef(null);
+  const frameHandlerRef = useRef(null);
+  const busyRef = useRef(false);
+  const lastSubmitRef = useRef(0);
+  const frameTimesRef = useRef([]);
+  const errCountRef = useRef(0);
+
+  const appRefs = useMemo(() => ({
+    frameHandlerRef,
+    processFrame: (video) => {
+      const worker = workerRef.current;
+      const s = settingsRef.current;
+      const e = engineRef.current;
+      if (!worker || !s.enabled || e.status !== "ready" || busyRef.current) return;
+      if (video.readyState < 2 || !video.videoWidth) return;
+      const now = performance.now();
+      const minInterval = 1000 / Math.max(1, s.targetFps);
+      if (now - lastSubmitRef.current < minInterval) return;
+      busyRef.current = true;
+      lastSubmitRef.current = now;
+      createImageBitmap(video).then((bitmap) => {
+        if (!workerRef.current) { bitmap.close(); return; }
+        workerRef.current.postMessage({
+          type: "frame", bitmap,
+          post: { maxOutputHeight: s.maxOutputHeight, brightness: s.brightness, contrast: s.contrast, sharpness: s.sharpness }
+        }, [bitmap]);
+      }).catch(() => { busyRef.current = false; });
+    }
+  }), []);
+
+  useEffect(() => { settingsRef.current = settings; saveSettings(settings); }, [settings]);
+  useEffect(() => { engineRef.current = engine; }, [engine]);
+
+  const initEngine = useCallback((useGPU) => {
+    if (workerRef.current) workerRef.current.terminate();
+    workerRef.current = null;
+    busyRef.current = false; errCountRef.current = 0; frameTimesRef.current = [];
+    setEngine({ status: "loading", progress: 0, provider: "", error: null, inferenceMs: 0, fps: 0, frames: 0 });
+
+    const worker = createAIWorker();
+    workerRef.current = worker;
+
+    worker.onmessage = (event) => {
+      const m = event.data;
+      if (m.type === "progress") {
+        const p = m.total > 0 ? Math.min(100, Math.round(m.loaded / m.total * 100)) : -1;
+        setEngine((prev) => ({ ...prev, status: "loading", progress: p, error: null }));
+      } else if (m.type === "ready") {
+        setEngine((prev) => ({ ...prev, status: "ready", progress: 100, provider: m.provider, error: null }));
+      } else if (m.type === "error") {
+        setEngine((prev) => ({ ...prev, status: "error", progress: 0, error: m.error }));
+      } else if (m.type === "frameError") {
+        busyRef.current = false; errCountRef.current += 1;
+        if (errCountRef.current >= 5) setEngine((prev) => ({ ...prev, status: "error", error: m.error }));
+      } else if (m.type === "frame") {
+        busyRef.current = false; errCountRef.current = 0;
+        const now = performance.now();
+        frameTimesRef.current.push(now);
+        while (frameTimesRef.current.length && now - frameTimesRef.current[0] > 2000) frameTimesRef.current.shift();
+        const times = frameTimesRef.current;
+        const fps = times.length > 1 ? Math.max(0, (times.length - 1) / ((times[times.length - 1] - times[0]) / 1000)) : 0;
+        const handler = frameHandlerRef.current;
+        const frame = { bitmap: m.bitmap, inferenceMs: m.inferenceMs };
+        if (handler) handler(frame); else frame.bitmap.close();
+        setEngine((prev) => ({ ...prev, status: "ready", error: null, inferenceMs: m.inferenceMs, fps, frames: prev.frames + 1 }));
+      }
+    };
+    worker.onerror = (e) => { busyRef.current = false; setEngine((prev) => ({ ...prev, status: "error", error: e.message || "Worker crashed" })); };
+    // Use relative path to work on GitHub Pages / Vercel / localhost
+    worker.postMessage({ 
+  type: "init", 
+  modelUrl: new URL("./dehazeformer_base.onnx", window.location.href).href, 
+  useGPU 
+});
+  }, []);
+
+  useEffect(() => {
+    if (settingsRef.current.enabled) initEngine(settingsRef.current.useGPU);
+    return () => { if (workerRef.current) workerRef.current.terminate(); workerRef.current = null; frameHandlerRef.current = null; };
+  }, [initEngine]);
+
+  const prevGPU = useRef(settings.useGPU);
+  useEffect(() => {
+    if (settings.useGPU !== prevGPU.current) {
+      prevGPU.current = settings.useGPU;
+      if (settingsRef.current.enabled) initEngine(settings.useGPU);
+    }
+  }, [settings.useGPU, initEngine]);
+
+  const updateSettings = useCallback((patch) => setSettings((prev) => ({ ...prev, ...patch })), []);
+  const resetSettings = useCallback(() => setSettings({ ...DEFAULT_SETTINGS }), []);
+  const reloadEngine = useCallback(() => initEngine(settingsRef.current.useGPU), [initEngine]);
+  const toggleCollapse = () => setCollapsed((p) => { const n = !p; localStorage.setItem("fogclear.sidebar", n ? "1" : "0"); return n; });
+
+  useEffect(() => { document.body.style.overflow = mobileOpen ? "hidden" : ""; return () => { document.body.style.overflow = ""; }; }, [mobileOpen]);
+
+  const pageTitles = { home: "Home", camera: "Live Camera", "ai-settings": "AI Settings", gps: "GPS & Location", safety: "Road Safety Tips", about: "About", settings: "Settings", info: "App Information" };
+
+  return (
+    <div className="min-h-screen">
+      <Sidebar collapsed={collapsed} onToggle={toggleCollapse} mobileOpen={mobileOpen} onClose={() => setMobileOpen(false)} page={page} setPage={setPage} />
+
+      <div className={`min-h-screen transition-[padding] duration-300 ${collapsed ? "lg:pl-[72px]" : "lg:pl-64"}`}>
+        <header className="sticky top-0 z-30 border-b border-white/10 bg-[#020617]/80 backdrop-blur-xl">
+          <div className="flex h-16 items-center gap-3 px-4 sm:px-6">
+            <button onClick={() => setMobileOpen(true)} className="rounded-xl p-2 text-slate-300 hover:bg-white/5 hover:text-white lg:hidden"><Icon name="Menu" className="h-5 w-5" /></button>
+            <button onClick={() => setPage("home")} className="flex items-center gap-2 lg:hidden">
+              <span className="flex h-8 w-8 items-center justify-center rounded-lg border border-cyan-400/30 bg-cyan-400/10 text-cyan-300"><Icon name="Eye" className="h-4 w-4" /></span>
+              <span className="text-sm font-bold tracking-wide text-white">FOGCLEAR AI</span>
+            </button>
+            <div className="hidden min-w-0 flex-1 lg:block">
+              <p className="truncate text-sm font-semibold text-white">{pageTitles[page]}</p>
+              <p className="truncate text-[11px] text-slate-500">Smart Road Visibility System</p>
+            </div>
+            <div className="ml-auto"><EnginePill engine={engine} enabled={settings.enabled} /></div>
+          </div>
+        </header>
+
+        <main className="mx-auto w-full max-w-7xl px-4 py-5 sm:px-6 lg:px-8 lg:py-7">
+          {page === "home" && <HomePage settings={settings} updateSettings={updateSettings} engine={engine} appRefs={appRefs} />}
+          {page === "camera" && <LiveCameraPage settings={settings} updateSettings={updateSettings} engine={engine} appRefs={appRefs} />}
+          {page === "ai-settings" && <AISettingsPage settings={settings} updateSettings={updateSettings} engine={engine} resetSettings={resetSettings} reloadEngine={reloadEngine} />}
+          {page === "gps" && <GPSPage />}
+          {page === "safety" && <SafetyPage />}
+          {page === "about" && <AboutPage />}
+          {page === "settings" && <SettingsPage settings={settings} updateSettings={updateSettings} resetSettings={resetSettings} />}
+          {page === "info" && <AppInfoPage />}
+        </main>
+      </div>
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+</script>
+</body>
+</html>
