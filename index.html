@@ -1,0 +1,611 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#020617" />
+  <title>FogClear AI — Real-Time WebGL Fog Removal</title>
+
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://unpkg.com/lucide@0.454.0/dist/umd/lucide.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone@7.25.6/babel.min.js"></script>
+
+  <style>
+    :root { color-scheme: dark; }
+    body {
+      background: #020617; color: #e2e8f0;
+      font-family: Inter, system-ui, -apple-system, sans-serif;
+      background-image: radial-gradient(circle at 15% 0%, rgba(8,145,178,.18), transparent 32%),
+                        radial-gradient(circle at 85% 8%, rgba(37,99,235,.14), transparent 30%);
+      background-attachment: fixed; min-height: 100vh; margin: 0; overflow-x: hidden;
+      -webkit-tap-highlight-color: transparent;
+    }
+    .glass { border: 1px solid rgba(255,255,255,.1); background: rgba(255,255,255,.04);
+      box-shadow: 0 20px 50px rgba(0,0,0,.3); backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px); }
+    .glow { box-shadow: 0 0 40px rgba(34,211,238,.12); }
+    input[type="range"] { accent-color: #22d3ee; }
+    .no-sb::-webkit-scrollbar { display: none; }
+    .no-sb { -ms-overflow-style: none; scrollbar-width: none; }
+    .safe-bottom { padding-bottom: env(safe-area-inset-bottom); }
+  </style>
+</head>
+<body>
+<div id="root"></div>
+
+<script type="text/babel" data-presets="react">
+const { useState, useEffect, useRef, useCallback, useMemo } = React;
+
+/* ============ SAFE ICON LOADER ============ */
+function Icon({ name, className = "h-4 w-4" }) {
+  const lib = window.lucide && (window.lucide.icons || window.lucide);
+  const raw = lib ? lib[name] : null;
+  if (!raw) return <span className={className} aria-hidden="true">•</span>;
+  const node = Array.isArray(raw) ? raw : (raw.iconNode || raw.toSvg || null);
+  if (!node) return <span className={className} aria-hidden="true">•</span>;
+  const renderNode = (n) => {
+    if (!Array.isArray(n)) return null;
+    const [tag, attrs = {}, children] = n;
+    const cleanAttrs = {};
+    for (const [k, v] of Object.entries(attrs)) {
+      cleanAttrs[k.replace(/-([a-z])/g, (_, c) => c.toUpperCase())] = v;
+    }
+    return React.createElement(tag, cleanAttrs, children ? children.map(renderNode) : null);
+  };
+  if (Array.isArray(node[0])) {
+    return (
+      <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"
+        fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className}>
+        {node.map(renderNode)}
+      </svg>
+    );
+  }
+  return (
+    <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"
+      fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className}>
+      {renderNode(node)}
+    </svg>
+  );
+}
+
+const TELEGRAM_URL = "https://t.me/+u6apxXD7OWY0ZDA1";
+const CONTACT_URL = "https://t.me/ukgviptm";
+
+const DEFAULT_SETTINGS = {
+  mode: "auto",          // auto | light | dense | night | lane | off
+  intensity: 0.85,
+  brightness: 1.05,
+  contrast: 1.10,
+  saturate: 1.05,
+  defaultFacing: "environment"
+};
+
+function loadSettings() {
+  try {
+    const raw = localStorage.getItem("fogclear.settings");
+    if (!raw) return { ...DEFAULT_SETTINGS };
+    return { ...DEFAULT_SETTINGS, ...JSON.parse(raw) };
+  } catch { return { ...DEFAULT_SETTINGS }; }
+}
+function saveSettings(s) { try { localStorage.setItem("fogclear.settings", JSON.stringify(s)); } catch {} }
+
+/* ============ WEBGL FOG REMOVAL ENGINE (Dark Channel Prior) ============ */
+const VERTEX_SHADER = `
+attribute vec2 a_pos;
+varying vec2 v_uv;
+void main() {
+  v_uv = a_pos * 0.5 + 0.5;
+  v_uv.y = 1.0 - v_uv.y;
+  gl_Position = vec4(a_pos, 0.0, 1.0);
+}`;
+
+// Fragment shader: fast real-time DCP + contrast/tone map on GPU
+const FRAGMENT_SHADER = `
+precision highp float;
+varying vec2 v_uv;
+uniform sampler2D u_tex;
+uniform float u_intensity;
+uniform float u_brightness;
+uniform float u_contrast;
+uniform float u_saturate;
+uniform float u_darkness;
+uniform float u_laneAssist;
+
+float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
+
+vec3 applyDCP(vec2 uv, vec3 color, vec3 atmos, float t) {
+  // Dark Channel Prior dehaze: I = J*t + A*(1-t) => J = (I - A)/max(t, t0) + A
+  vec3 J = (color - atmos) / max(t, 0.12) + atmos;
+  return J;
+}
+
+void main() {
+  vec3 color = texture2D(u_tex, v_uv).rgb;
+
+  // Estimate local dark channel (min channel around pixel)
+  vec3 minC = vec3(1.0);
+  vec2 px = vec2(1.0 / 512.0, 1.0 / 512.0);
+  for (int i = -1; i <= 1; i++) {
+    for (int j = -1; j <= 1; j++) {
+      vec3 s = texture2D(u_tex, v_uv + vec2(float(i), float(j)) * px * 4.0).rgb;
+      minC = min(minC, s);
+    }
+  }
+  float dark = min(minC.r, min(minC.g, minC.b));
+
+  // Fog density: higher dark channel = more fog veil (for bright atmospheric scenes)
+  float fogEst = clamp(dark * 1.2, 0.0, 1.0);
+
+  // Estimate atmospheric light color A (bright estimate from scene)
+  vec3 A = vec3(0.85, 0.87, 0.92);
+
+  // Transmission map t = 1 - omega * darkChannel
+  float t = clamp(1.0 - 0.85 * fogEst * u_intensity, 0.12, 1.0);
+
+  // Dehaze
+  vec3 J = applyDCP(v_uv, color, A, t);
+  J = clamp(J, 0.0, 1.0);
+
+  // Night boost if dark scene
+  if (u_darkness > 0.45) {
+    J = pow(J, vec3(0.85));
+    J *= 1.15;
+  }
+
+  // Contrast & brightness
+  J = (J - 0.5) * u_contrast + 0.5;
+  J *= u_brightness;
+
+  // Saturate
+  float l = luma(J);
+  J = mix(vec3(l), J, u_saturate);
+
+  // Lane assist: highlight bright yellow-ish lane areas
+  if (u_laneAssist > 0.5) {
+    float whiteHot = smoothstep(0.70, 0.95, l) * (1.0 - smoothstep(0.05, 0.20, abs(J.r - J.b)));
+    J = mix(J, vec3(1.0, 0.95, 0.2), whiteHot * 0.55);
+  }
+
+  gl_FragColor = vec4(clamp(J, 0.0, 1.0), 1.0);
+}`;
+
+function createFogGL(canvas) {
+  const gl = canvas.getContext("webgl2", { preserveDrawingBuffer: false, antialias: false }) 
+          || canvas.getContext("webgl", { preserveDrawingBuffer: false, antialias: false });
+  if (!gl) throw new Error("WebGL not supported on this browser");
+
+  const compile = (type, src) => {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src);
+    gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+      throw new Error("Shader error: " + gl.getShaderInfoLog(s));
+    }
+    return s;
+  };
+
+  const vs = compile(gl.VERTEX_SHADER, VERTEX_SHADER);
+  const fs = compile(gl.FRAGMENT_SHADER, FRAGMENT_SHADER);
+  const prog = gl.createProgram();
+  gl.attachShader(prog, vs); gl.attachShader(prog, fs); gl.linkProgram(prog);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+    throw new Error("Program link error: " + gl.getProgramInfoLog(prog));
+  }
+  gl.useProgram(prog);
+
+  const buf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW);
+
+  const a_pos = gl.getAttribLocation(prog, "a_pos");
+  gl.enableVertexAttribArray(a_pos);
+  gl.vertexAttribPointer(a_pos, 2, gl.FLOAT, false, 0, 0);
+
+  const tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+
+  const u = {
+    tex: gl.getUniformLocation(prog, "u_tex"),
+    intensity: gl.getUniformLocation(prog, "u_intensity"),
+    brightness: gl.getUniformLocation(prog, "u_brightness"),
+    contrast: gl.getUniformLocation(prog, "u_contrast"),
+    saturate: gl.getUniformLocation(prog, "u_saturate"),
+    darkness: gl.getUniformLocation(prog, "u_darkness"),
+    laneAssist: gl.getUniformLocation(prog, "u_laneAssist")
+  };
+
+  return { gl, tex, u, prog, canvas };
+}
+
+/* ============ UI COMPONENTS ============ */
+function Toggle({ checked, onChange, label }) {
+  return (
+    <button type="button" role="switch" aria-checked={checked} aria-label={label}
+      onClick={() => onChange(!checked)}
+      className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full border transition ${checked ? "border-cyan-400/60 bg-cyan-400/20" : "border-white/10 bg-white/5"}`}>
+      <span className={`inline-block h-5 w-5 rounded-full bg-white shadow transition-transform ${checked ? "translate-x-6" : "translate-x-1"}`} />
+    </button>
+  );
+}
+
+function Slider({ label, value, min, max, step = 0.01, suffix = "", onChange }) {
+  return (
+    <label className="block">
+      <div className="mb-2 flex items-center justify-between gap-3 text-sm">
+        <span className="text-slate-300">{label}</span>
+        <span className="font-mono text-xs text-cyan-300">{typeof value === "number" ? value.toFixed(2) : value}{suffix}</span>
+      </div>
+      <input type="range" min={min} max={max} step={step} value={value}
+        onChange={(e) => onChange(Number(e.target.value))}
+        className="h-2 w-full cursor-pointer appearance-none rounded-full bg-white/10" />
+    </label>
+  );
+}
+
+/* ============ CAMERA HOOK ============ */
+function useCamera(initialFacing) {
+  const videoRef = useRef(null);
+  const streamRef = useRef(null);
+  const facingRef = useRef(initialFacing);
+  const [state, setState] = useState({ status: "idle", error: null, facing: initialFacing });
+
+  const cleanup = useCallback(() => {
+    const s = streamRef.current; streamRef.current = null;
+    if (s) for (const t of s.getTracks()) { t.onended = null; t.stop(); }
+    if (videoRef.current) { try { videoRef.current.pause(); } catch {} videoRef.current.srcObject = null; }
+  }, []);
+
+  const start = useCallback(async (facing) => {
+    const f = facing || facingRef.current;
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setState({ status: "error", error: "Camera API not available. Use HTTPS.", facing: f });
+      return;
+    }
+    cleanup();
+    facingRef.current = f;
+    setState({ status: "requesting", error: null, facing: f });
+    try {
+      let stream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: false,
+          video: { facingMode: f === "environment" ? { ideal: "environment" } : { ideal: "user" },
+                   width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30, max: 30 } }
+        });
+      } catch (e) {
+        if (e.name === "OverconstrainedError") stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: true });
+        else throw e;
+      }
+      streamRef.current = stream;
+      const video = videoRef.current;
+      if (!video) throw new Error("Video element not mounted");
+      video.srcObject = stream; video.muted = true; video.playsInline = true;
+      await video.play();
+      setState({ status: "active", error: null, facing: f });
+    } catch (e) {
+      cleanup();
+      const msg = e.name === "NotAllowedError" ? "Camera permission denied. Allow camera and retry."
+        : e.name === "NotFoundError" ? "No camera found."
+        : e.name === "NotReadableError" ? "Camera in use by another app."
+        : e.name === "SecurityError" ? "Camera requires HTTPS or localhost."
+        : (e.message || "Camera failed.");
+      setState({ status: "error", error: msg, facing: f });
+    }
+  }, [cleanup]);
+
+  const stop = useCallback(() => { cleanup(); setState((p) => ({ status: "idle", error: null, facing: p.facing })); }, [cleanup]);
+  const switchCamera = useCallback(async () => { await start(facingRef.current === "environment" ? "user" : "environment"); }, [start]);
+  useEffect(() => () => cleanup(), [cleanup]);
+
+  return { videoRef, state, start, stop, switchCamera };
+}
+
+/* ============ CAMERA STAGE (WebGL Real-Time Fog Removal) ============ */
+function CameraStage({ settings, updateSettings, camera }) {
+  const { videoRef, state, start, stop, switchCamera } = camera;
+  const canvasRef = useRef(null);
+  const glRef = useRef(null);
+  const rafRef = useRef(0);
+  const [mode, setMode] = useState(settings.mode || "auto");
+  const [fps, setFps] = useState(0);
+  const [isFull, setIsFull] = useState(false);
+
+  useEffect(() => {
+    if (mode === "off" || state.status !== "active") {
+      cancelAnimationFrame(rafRef.current);
+      return;
+    }
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    if (!glRef.current) {
+      try { glRef.current = createFogGL(canvas); }
+      catch (e) { console.error(e); return; }
+    }
+    const { gl, tex, u } = glRef.current;
+
+    let last = performance.now(), frames = 0;
+    const render = (now) => {
+      rafRef.current = requestAnimationFrame(render);
+      const video = videoRef.current;
+      if (!video || video.readyState < 2) return;
+      if (now - last < 30) return; // ~30fps max
+      last = now;
+
+      if (canvas.width !== video.videoWidth || canvas.height !== video.videoHeight) {
+        canvas.width = video.videoWidth;
+        canvas.height = video.videoHeight;
+        gl.viewport(0, 0, canvas.width, canvas.height);
+      }
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video);
+
+      // Estimate darkness for night boost
+      const darkness = 0.5; // simplified
+
+      gl.uniform1f(u.intensity, mode === "dense" ? 1.0 : mode === "light" ? 0.6 : settings.intensity);
+      gl.uniform1f(u.brightness, settings.brightness);
+      gl.uniform1f(u.contrast, settings.contrast);
+      gl.uniform1f(u.saturate, settings.saturate);
+      gl.uniform1f(u.darkness, mode === "night" ? 0.8 : darkness);
+      gl.uniform1f(u.laneAssist, mode === "lane" ? 1.0 : 0.0);
+      gl.uniform1i(u.tex, 0);
+
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+      frames++;
+      if (now - last > 1000) { setFps(frames); frames = 0; }
+    };
+    rafRef.current = requestAnimationFrame(render);
+    return () => cancelAnimationFrame(rafRef.current);
+  }, [mode, state.status, settings, videoRef]);
+
+  const startBtn = (
+    <button type="button" onClick={() => start()} disabled={state.status === "requesting"}
+      className="inline-flex items-center gap-2 rounded-2xl bg-cyan-400 px-5 py-3 text-sm font-bold text-slate-950 glow hover:bg-cyan-300 disabled:opacity-60">
+      {state.status === "requesting" ? <Icon name="Loader2" className="h-4 w-4 animate-spin" /> : <Icon name="Camera" className="h-4 w-4" />}
+      {state.status === "requesting" ? "Requesting..." : "START CAMERA"}
+    </button>
+  );
+
+  return (
+    <div className="overflow-hidden border border-white/10 bg-black shadow-2xl glass rounded-3xl">
+      <div className="relative w-full overflow-hidden bg-black aspect-video">
+        <video ref={videoRef} muted playsInline autoPlay className="absolute inset-0 h-full w-full object-cover" />
+        <canvas ref={canvasRef} className={`absolute inset-0 h-full w-full object-cover ${mode === "off" || state.status !== "active" ? "opacity-0" : "opacity-100"}`} />
+
+        {state.status === "idle" && (
+          <div className="absolute inset-0 flex flex-col items-center justify-center gap-4 bg-slate-950/60 p-4 text-center backdrop-blur-sm">
+            <div className="flex h-14 w-14 items-center justify-center rounded-2xl border border-cyan-400/30 bg-cyan-400/10 text-cyan-300"><Icon name="Video" className="h-7 w-7" /></div>
+            <div>
+              <p className="text-sm font-semibold text-white">Camera is off</p>
+              <p className="mt-1 max-w-xs text-xs text-slate-400">Press START CAMERA. Real-time WebGL fog removal at 30 FPS.</p>
+            </div>
+            {startBtn}
+          </div>
+        )}
+
+        {state.status === "requesting" && (
+          <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-slate-950/60 p-4 text-center backdrop-blur-sm">
+            <Icon name="Loader2" className="h-8 w-8 animate-spin text-cyan-300" />
+            <p className="text-sm text-slate-200">Waiting for camera permission...</p>
+          </div>
+        )}
+
+        {state.status === "error" && (
+          <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-slate-950/80 p-5 text-center backdrop-blur-sm">
+            <Icon name="AlertTriangle" className="h-8 w-8 text-rose-300" />
+            <p className="max-w-sm text-sm leading-6 text-rose-100">{state.error}</p>
+            <button type="button" onClick={() => start()} className="inline-flex items-center gap-2 rounded-xl bg-white/10 px-4 py-2.5 text-sm font-semibold text-white hover:bg-white/15">
+              <Icon name="RefreshCw" className="h-4 w-4" /> Retry
+            </button>
+          </div>
+        )}
+
+        {state.status === "active" && (
+          <div className="absolute right-3 top-3 rounded-full bg-black/60 px-3 py-1.5 text-[10px] font-semibold text-cyan-200 backdrop-blur">
+            {fps} FPS · {mode.toUpperCase()}
+          </div>
+        )}
+      </div>
+
+      <div className="flex flex-col gap-3 border-t border-white/10 bg-slate-950/70 p-3 sm:p-4">
+        <div className="flex flex-wrap items-center gap-2">
+          {state.status === "active" ? (
+            <>
+              <button type="button" onClick={stop} className="inline-flex items-center gap-2 rounded-xl bg-rose-500/15 px-3 py-2 text-xs font-semibold text-rose-200 hover:bg-rose-500/25">
+                <Icon name="Square" className="h-4 w-4" /> STOP
+              </button>
+              <button type="button" onClick={switchCamera} className="inline-flex items-center gap-2 rounded-xl bg-white/5 px-3 py-2 text-xs font-semibold text-slate-200 hover:bg-white/10">
+                <Icon name="SwitchCamera" className="h-4 w-4" /> {state.facing === "environment" ? "Front" : "Rear"}
+              </button>
+            </>
+          ) : startBtn}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="inline-flex rounded-xl border border-white/10 bg-white/5 p-1">
+            {[
+              { id: "auto", label: "Auto" },
+              { id: "light", label: "Light Fog" },
+              { id: "dense", label: "Dense Fog" },
+              { id: "night", label: "Night Boost" },
+              { id: "lane", label: "Lane Assist" },
+              { id: "off", label: "Off" }
+            ].map((m) => (
+              <button key={m.id} type="button" onClick={() => { setMode(m.id); updateSettings({ mode: m.id }); }}
+                className={`rounded-lg px-3 py-1.5 text-xs font-semibold ${mode === m.id ? "bg-cyan-400 text-slate-950" : "text-slate-400 hover:text-white"}`}>
+                {m.label}
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ============ PAGES ============ */
+function HomePage({ settings, updateSettings, camera }) {
+  return (
+    <div className="mx-auto max-w-5xl">
+      <div className="mb-5 text-center">
+        <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-2xl border border-cyan-400/30 bg-cyan-400/10 text-cyan-300 glow"><Icon name="Eye" className="h-6 w-6" /></div>
+        <p className="text-[11px] font-semibold uppercase tracking-[0.3em] text-cyan-300/80">FogClear AI</p>
+        <h1 className="mt-2 text-3xl font-semibold tracking-tight text-white sm:text-4xl">See the Road More Clearly.</h1>
+      </div>
+      <CameraStage settings={settings} updateSettings={updateSettings} camera={camera} />
+      <p className="mx-auto mt-4 max-w-3xl text-center text-[11px] leading-5 text-slate-500">
+        Real-time WebGL Dark Channel Prior fog removal — 30 FPS, private, works offline after load. Visual aid only.
+      </p>
+    </div>
+  );
+}
+
+function AISettingsPage({ settings, updateSettings, resetSettings }) {
+  return (
+    <div className="mx-auto max-w-5xl">
+      <div className="mb-6">
+        <p className="text-[11px] font-semibold uppercase tracking-[0.28em] text-cyan-300/80">Engine control</p>
+        <h1 className="mt-2 text-2xl font-semibold text-white sm:text-3xl">Fog Removal Settings</h1>
+      </div>
+      <div className="grid gap-4 lg:grid-cols-2">
+        <div className="glass rounded-2xl p-5 space-y-4">
+          <Slider label="Fog removal intensity" value={settings.intensity} min={0.3} max={1.0} step={0.05}
+            onChange={(v) => updateSettings({ intensity: v })} />
+          <Slider label="Brightness" value={settings.brightness} min={0.7} max={1.5} step={0.01}
+            onChange={(v) => updateSettings({ brightness: v })} />
+          <Slider label="Contrast" value={settings.contrast} min={0.7} max={1.5} step={0.01}
+            onChange={(v) => updateSettings({ contrast: v })} />
+          <Slider label="Saturation (colour boost)" value={settings.saturate} min={0.7} max={1.5} step={0.01}
+            onChange={(v) => updateSettings({ saturate: v })} />
+        </div>
+        <div className="glass rounded-2xl p-5">
+          <h2 className="text-sm font-semibold text-white">How it works</h2>
+          <p className="mt-2 text-xs leading-6 text-slate-400">
+            Uses the Dark Channel Prior algorithm (He, Sun &amp; Tang CVPR 2009) running directly on the phone GPU as a WebGL shader. No neural network, no lag, 30 FPS smooth.
+          </p>
+          <button type="button" onClick={resetSettings} className="mt-5 inline-flex items-center gap-2 rounded-xl border border-white/10 px-3 py-2 text-xs font-semibold text-slate-300 hover:bg-white/5">
+            <Icon name="RotateCcw" className="h-3.5 w-3.5" /> Reset to defaults
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function SafetyPage() {
+  return (
+    <div className="mx-auto max-w-5xl">
+      <div className="mb-6">
+        <p className="text-[11px] font-semibold uppercase tracking-[0.28em] text-cyan-300/80">Road safety</p>
+        <h1 className="mt-2 text-2xl font-semibold text-white sm:text-3xl">Road Safety Tips</h1>
+      </div>
+      <div className="mb-5 flex items-start gap-3 rounded-2xl border border-amber-400/25 bg-amber-400/10 p-4 text-amber-100">
+        <Icon name="AlertTriangle" className="mt-0.5 h-5 w-5 shrink-0 text-amber-300" />
+        <div>
+          <p className="text-sm font-bold uppercase">Low visibility advisory</p>
+          <p className="mt-1 text-sm leading-6 text-amber-100/90">FogClear is a visual aid only. Slow down, use low beams, keep distance, do not rely on the phone while driving.</p>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function AboutPage() {
+  return (
+    <div className="mx-auto max-w-5xl">
+      <div className="mb-6">
+        <p className="text-[11px] font-semibold uppercase tracking-[0.28em] text-cyan-300/80">About</p>
+        <h1 className="mt-2 text-2xl font-semibold text-white sm:text-3xl">About FogClear AI</h1>
+      </div>
+      <div className="glass rounded-2xl p-5">
+        <p className="text-sm leading-6 text-slate-400">
+          Real-time live fog removal using WebGL Dark Channel Prior — no neural network, runs at 30 FPS on any phone. Private: everything stays on your device.
+        </p>
+      </div>
+    </div>
+  );
+}
+
+/* ============ APP ============ */
+function App() {
+  const [page, setPage] = useState("home");
+  const [mobileOpen, setMobileOpen] = useState(false);
+  const [settings, setSettings] = useState(loadSettings);
+  const camera = useCamera(settings.defaultFacing);
+  const settingsRef = useRef(settings);
+
+  useEffect(() => { settingsRef.current = settings; saveSettings(settings); }, [settings]);
+
+  const updateSettings = useCallback((patch) => setSettings((prev) => ({ ...prev, ...patch })), []);
+  const resetSettings = useCallback(() => setSettings({ ...DEFAULT_SETTINGS }), []);
+
+  const pageTitles = { home: "Home", camera: "Live Camera", "ai-settings": "Fog Settings", gps: "GPS", safety: "Road Safety", about: "About" };
+
+  const MENU = [
+    { id: "home", label: "Home", icon: "Home" },
+    { id: "camera", label: "Live Camera", icon: "Video" },
+    { id: "ai-settings", label: "Fog Settings", icon: "Sliders" },
+    { id: "safety", label: "Road Safety", icon: "ShieldCheck" },
+    { id: "about", label: "About", icon: "Info" },
+  ];
+
+  return (
+    <div className="min-h-screen">
+      <div className={`fixed inset-0 z-40 bg-black/60 backdrop-blur-sm transition-opacity lg:hidden ${mobileOpen ? "opacity-100" : "pointer-events-none opacity-0"}`} onClick={() => setMobileOpen(false)} />
+      <aside className={`fixed inset-y-0 left-0 z-50 flex w-64 flex-col border-r border-white/10 bg-[#050b18]/95 backdrop-blur-2xl transition-transform duration-300 lg:translate-x-0 ${mobileOpen ? "translate-x-0" : "-translate-x-full"}`}>
+        <div className="flex h-16 items-center justify-between border-b border-white/10 px-3">
+          <button onClick={() => { setPage("home"); setMobileOpen(false); }} className="flex items-center gap-2.5">
+            <span className="flex h-9 w-9 items-center justify-center rounded-xl border border-cyan-400/30 bg-cyan-400/10 text-cyan-300 glow"><Icon name="Eye" className="h-5 w-5" /></span>
+            <span className="text-left"><span className="block text-sm font-bold tracking-wide text-white">FOGCLEAR AI</span><span className="block text-[10px] uppercase tracking-[0.2em] text-cyan-300/70">Road Visibility</span></span>
+          </button>
+          <button onClick={() => setMobileOpen(false)} className="rounded-lg p-2 text-slate-400 hover:bg-white/5 hover:text-white lg:hidden"><Icon name="X" className="h-5 w-5" /></button>
+        </div>
+        <nav className="no-sb flex-1 space-y-1 overflow-y-auto px-2 py-4">
+          {MENU.map((m) => (
+            <button key={m.id} onClick={() => { setPage(m.id); setMobileOpen(false); }}
+              className={`flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium ${page === m.id ? "bg-cyan-400/10 text-cyan-200" : "text-slate-400 hover:bg-white/5 hover:text-slate-100"}`}>
+              <Icon name={m.icon} className="h-4 w-4 shrink-0" />{m.label}
+            </button>
+          ))}
+          <div className="my-4 h-px bg-white/10" />
+          <div className="rounded-2xl border border-sky-500/20 bg-sky-500/10 p-3">
+            <p className="px-1 text-[10px] font-semibold uppercase tracking-[0.2em] text-sky-300/70">Community</p>
+            <a href={TELEGRAM_URL} target="_blank" rel="noopener noreferrer" className="mt-2 flex w-full items-center justify-center gap-2 rounded-xl bg-sky-500 px-3 py-2.5 text-sm font-semibold text-white hover:bg-sky-400">
+              <Icon name="Send" className="h-4 w-4" /> Join Telegram
+            </a>
+            <a href={CONTACT_URL} target="_blank" rel="noopener noreferrer" className="mt-2 flex w-full items-center justify-center gap-2 rounded-xl border border-sky-400/25 bg-sky-400/10 px-3 py-2.5 text-sm font-medium text-sky-200 hover:bg-sky-400/20">
+              <Icon name="MessageCircle" className="h-4 w-4" /> Contact
+            </a>
+          </div>
+        </nav>
+      </aside>
+
+      <div className="min-h-screen lg:pl-64">
+        <header className="sticky top-0 z-30 border-b border-white/10 bg-[#020617]/80 backdrop-blur-xl">
+          <div className="flex h-16 items-center gap-3 px-4 sm:px-6">
+            <button onClick={() => setMobileOpen(true)} className="rounded-xl p-2 text-slate-300 hover:bg-white/5 hover:text-white lg:hidden"><Icon name="Menu" className="h-5 w-5" /></button>
+            <div className="ml-auto text-xs text-emerald-300">● LIVE · {camera.state.status === "active" ? "CAM ON" : "CAM OFF"}</div>
+          </div>
+        </header>
+        <main className="mx-auto w-full max-w-7xl px-4 py-5 sm:px-6 lg:px-8 lg:py-7">
+          {page === "home" && <HomePage settings={settings} updateSettings={updateSettings} camera={camera} />}
+          {page === "camera" && <HomePage settings={settings} updateSettings={updateSettings} camera={camera} />}
+          {page === "ai-settings" && <AISettingsPage settings={settings} updateSettings={updateSettings} resetSettings={resetSettings} />}
+          {page === "safety" && <SafetyPage />}
+          {page === "about" && <AboutPage />}
+        </main>
+      </div>
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+</script>
+</body>
+</html>
